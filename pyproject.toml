@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sql-mcpserver"
+version = "0.1.0"
+description = "MCP server for SQL databases with read-only and CRUD modes"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.10",
+    "sqlalchemy>=2.0",
+]
+
+[project.optional-dependencies]
+mssql = ["pyodbc>=5"]
+postgres = ["psycopg[binary]>=3"]
+mysql = ["pymysql>=1.1"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+sql-mcpserver = "sql_mcpserver.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sql_mcpserver"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
