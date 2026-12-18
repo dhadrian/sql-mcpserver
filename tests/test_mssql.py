@@ -38,13 +38,22 @@ def mssql():
             END""",
         f"CREATE VIEW {s}.big_orders AS SELECT id, customer FROM {s}.orders WHERE amount > 100",
         f"CREATE PROCEDURE {s}.uses_missing AS SELECT * FROM {s}.does_not_exist",
+        f"""CREATE TABLE {s}.tickets (
+                id INT IDENTITY PRIMARY KEY, title NVARCHAR(50),
+                created_by NVARCHAR(50), created_at DATETIMEOFFSET,
+                updated_by NVARCHAR(50), updated_at DATETIME2)""",
+        f"""CREATE TABLE {s}.ticket_history (
+                id INT IDENTITY PRIMARY KEY, ticket_id INT, changed_by NVARCHAR(50))""",
+        f"""CREATE TRIGGER {s}.tr_tickets ON {s}.tickets AFTER INSERT, UPDATE AS
+                INSERT INTO {s}.ticket_history (ticket_id, changed_by)
+                SELECT id, CAST(SESSION_CONTEXT(N'mcp_user') AS NVARCHAR(50)) FROM inserted""",
     ]
     with db.engine.begin() as conn:
         for stmt in ddl:
             conn.execute(text(stmt))
     yield db, s
     with db.engine.begin() as conn:
-        for obj in ("PROCEDURE uses_missing", "VIEW big_orders", "PROCEDURE archive_big", "PROCEDURE get_orders",
+        for obj in ("TABLE ticket_history", "TABLE tickets", "PROCEDURE uses_missing", "VIEW big_orders", "PROCEDURE archive_big", "PROCEDURE get_orders",
                     "PROCEDURE add_order", "TABLE order_log", "TABLE orders"):
             kind, name = obj.split()
             conn.execute(text(f"DROP {kind} IF EXISTS {s}.{name}"))
@@ -130,3 +139,32 @@ def test_read_query_blocks_batched_write(mssql):
     ):
         with pytest.raises(QueryError):
             db.read_query(sql)
+
+
+STAMP = {"created_by": "created_by", "created_at": "created_at", "updated_by": "updated_by", "updated_at": "updated_at"}
+
+
+def test_user_reaches_triggers_and_is_stamped(mssql):
+    base, s = mssql
+    db = SQLDatabase(engine=base.engine, stamp=STAMP)
+    db.insert_rows("tickets", [{"title": "printer"}], schema=s, user="alice")
+    db.update_rows("tickets", {"title": "printer jam"}, {"title": "printer"}, schema=s, user="bob")
+    db.update_rows("tickets", {"title": "printer fixed"}, {"title": "printer jam"}, schema=s)  # no user
+
+    t = db.select_rows("tickets", schema=s)["rows"][0]
+    assert t["created_by"] == "alice" and t["updated_by"] == "bob"  # the anonymous write left updated_by alone
+    assert t["created_at"].endswith("+00:00")  # DATETIMEOFFSET stored as UTC
+    assert "T" in t["updated_at"]
+
+    history = [h["changed_by"] for h in db.select_rows("ticket_history", schema=s, order_by=["id"])["rows"]]
+    assert history == ["alice", "bob", None]  # the name is cleared between writes on pooled connections
+
+
+def test_row_limit_uses_real_rowcount(mssql):
+    base, s = mssql
+    db = SQLDatabase(engine=base.engine, stamp=STAMP)
+    db.insert_rows("tickets", [{"title": "a"}, {"title": "b"}], schema=s, user="alice")
+    with pytest.raises(QueryError, match="would affect"):
+        db.update_rows("tickets", {"title": "z"}, {"title": ["a", "b"]}, schema=s, user="alice", max_rows=1)
+    assert db.select_rows("tickets", where={"title": "z"}, schema=s)["row_count"] == 0
+    assert db.delete_rows("tickets", {"title": ["a", "b"]}, schema=s, user="alice", max_rows=2) == {"deleted": 2}

@@ -80,6 +80,23 @@ def _coerce(column, value: Any) -> Any:
     return value
 
 
+def _now_for(column) -> Any:
+    """Current UTC time in a form the column accepts."""
+    now = dt.datetime.now(dt.timezone.utc)
+    ctype = column.type
+    if "DATETIMEOFFSET" in type(ctype).__name__.upper() or getattr(ctype, "timezone", False):
+        return now
+    try:
+        py_type = ctype.python_type
+    except NotImplementedError:
+        py_type = None
+    if py_type is dt.date:
+        return now.date()
+    if py_type is str:
+        return now.isoformat(timespec="seconds")
+    return now.replace(tzinfo=None)  # naive DATETIME columns hold UTC
+
+
 def _split_name(name: str, schema: str | None) -> tuple[str | None, str]:
     """Accept ``name`` + ``schema``, or a qualified ``schema.name`` / ``[schema].[name]``."""
     name = name.strip()
@@ -214,21 +231,33 @@ class SQLDatabase:
         max_rows: int = 1000,
         engine: Engine | None = None,
         audit: AuditLog | None = None,
+        stamp: dict[str, str] | None = None,
     ):
         if engine is None and not url:
             raise ValueError("Either url or engine is required.")
         self.engine = engine or create_engine(url, pool_pre_ping=True)
         self.max_rows = max_rows
         self.audit = audit or AuditLog(None)
+        self.stamp = dict(stamp or {})  # e.g. {"updated_by": "updated_by", "updated_at": "modified_on"}
+        self._default_schema: str | None = None
 
     @property
     def dialect(self) -> str:
         return self.engine.dialect.name
 
+    @property
+    def default_schema(self) -> str:
+        if self._default_schema is None:
+            self._default_schema = inspect(self.engine).default_schema_name or "main"
+        return self._default_schema
+
     # ---------------- schema ---------------- #
     def _table(self, name: str, schema: str | None = None) -> Table:
+        # SQL Server rejects "OUTPUT inserted.id" on tables with triggers (error 334),
+        # so read new identity values back with SCOPE_IDENTITY() instead.
+        extra = {"implicit_returning": False} if self.dialect == "mssql" else {}
         try:
-            return Table(name, MetaData(), autoload_with=self.engine, schema=schema)
+            return Table(name, MetaData(), autoload_with=self.engine, schema=schema, **extra)
         except NoSuchTableError as exc:
             raise QueryError(f"Table '{name}' not found.") from exc
 
@@ -330,6 +359,7 @@ class SQLDatabase:
         columns = list(result.keys())
         fetched = result.fetchmany(limit + 1)
         truncated = len(fetched) > limit
+        result.close()  # free the cursor (SQL Server allows one open result per connection)
         rows = [{k: to_jsonable(v) for k, v in zip(columns, r)} for r in fetched[:limit]]
         return {"columns": columns, "rows": rows, "row_count": len(rows), "truncated": truncated}
 
@@ -516,14 +546,73 @@ class SQLDatabase:
         return {"schema": schema, "name": name, "type": "VIEW", "definition": insp.get_view_definition(name, schema=schema)}
 
     # ---------------- write ---------------- #
+    @contextmanager
+    def _write_transaction(self, user: str | None) -> Iterator[Connection]:
+        """A write transaction that tells the database who is making the change, so
+        triggers can read it: SESSION_CONTEXT(N'mcp_user') on SQL Server,
+        current_setting('mcp.user', true) on PostgreSQL, @mcp_user on MySQL."""
+        name = self.dialect
+        with self.engine.begin() as conn:
+            if name == "mssql":
+                conn.execute(text("EXEC sp_set_session_context @key = N'mcp_user', @value = :u"), {"u": user})
+            elif name == "postgresql" and user:
+                conn.execute(text("SELECT set_config('mcp.user', :u, true)"), {"u": user})
+            elif name in ("mysql", "mariadb"):
+                conn.execute(text("SET @mcp_user = :u"), {"u": user})
+            yield conn
+            if name == "mssql":  # don't leave the name on a pooled connection
+                conn.execute(text("EXEC sp_set_session_context @key = N'mcp_user', @value = NULL"))
+            elif name in ("mysql", "mariadb"):
+                conn.execute(text("SET @mcp_user = NULL"))
+
+    def _managed_columns(self, t: Table) -> set[str]:
+        return {col for col in self.stamp.values() if col in t.c}
+
+    def _reject_managed(self, t: Table, names) -> None:
+        bad = self._managed_columns(t) & set(names)
+        if bad:
+            raise QueryError(f"Column(s) {', '.join(sorted(bad))} are filled in by the server and can't be set.")
+
+    def _stamps(self, t: Table, kinds: tuple[str, ...], user: str | None) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for kind in kinds:
+            by, at = self.stamp.get(f"{kind}_by"), self.stamp.get(f"{kind}_at")
+            if by and by in t.c and user:
+                out[by] = user
+            if at and at in t.c:
+                out[at] = _now_for(t.c[at])
+        return out
+
+    @staticmethod
+    def _check_rowcount(count: int, max_rows: int | None, action: str) -> None:
+        if max_rows is None:
+            return
+        if count is None or count < 0:
+            raise QueryError(f"Can't verify how many rows the {action} affects, so it was not applied.")
+        if count > max_rows:
+            raise QueryError(
+                f"This {action} would affect {count} rows; your limit is {max_rows}. Nothing was changed."
+            )
+
     def insert_rows(
-        self, table: str, rows: list[dict[str, Any]], schema: str | None = None, actor: str | None = None
+        self,
+        table: str,
+        rows: list[dict[str, Any]],
+        schema: str | None = None,
+        user: str | None = None,
+        client: str | None = None,
+        max_rows: int | None = None,
     ) -> dict:
-        with self.audit.record("insert_rows", table=table, schema=schema, actor=actor, params=rows) as entry:
+        with self.audit.record("insert_rows", user=user, client=client, table=table, schema=schema, params=rows) as entry:
             if not rows:
                 raise QueryError("No rows to insert.")
+            if max_rows is not None and len(rows) > max_rows:
+                raise QueryError(f"{len(rows)} rows is over your limit of {max_rows} per write. Nothing was inserted.")
             t = self._table(table, schema)
-            payload = [{k: _coerce(self._column(t, k), v) for k, v in row.items()} for row in rows]
+            for row in rows:
+                self._reject_managed(t, row)
+            stamps = self._stamps(t, ("created", "updated"), user)
+            payload = [{**{k: _coerce(self._column(t, k), v) for k, v in row.items()}, **stamps} for row in rows]
             if any(not row for row in payload):
                 raise QueryError("Each row needs at least one column.")
             # Rows may supply different column sets; executemany needs uniform keys, so group them
@@ -532,7 +621,7 @@ class SQLDatabase:
             for row in payload:
                 groups.setdefault(tuple(sorted(row)), []).append(row)
             entry["sql"] = [self._sql(insert(t), column_keys=list(keys)) for keys in groups]
-            with self.engine.begin() as conn:
+            with self._write_transaction(user) as conn:
                 for group in groups.values():
                     result = conn.execute(insert(t), group)
                 out: dict[str, Any] = {"inserted": len(payload)}
@@ -554,41 +643,62 @@ class SQLDatabase:
         values: dict[str, Any],
         where: dict[str, Any],
         schema: str | None = None,
-        actor: str | None = None,
+        user: str | None = None,
+        client: str | None = None,
+        max_rows: int | None = None,
     ) -> dict:
         with self.audit.record(
-            "update_rows", table=table, schema=schema, actor=actor, params={"values": values, "where": where}
+            "update_rows", user=user, client=client, table=table, schema=schema,
+            params={"values": values, "where": where},
         ) as entry:
             if not values:
                 raise QueryError("No values to update.")
             t = self._table(table, schema)
+            self._reject_managed(t, values)
             clause = self._required_where(t, where, "updates")
             vals = {k: _coerce(self._column(t, k), v) for k, v in values.items()}
+            vals.update(self._stamps(t, ("updated",), user))
             stmt = update(t).where(clause).values(**vals)
             entry["sql"] = self._sql(stmt)
-            with self.engine.begin() as conn:
+            with self._write_transaction(user) as conn:
                 count = conn.execute(stmt).rowcount
+                self._check_rowcount(count, max_rows, "update")
             entry["rowcount"] = count
             return {"updated": count}
 
     def delete_rows(
-        self, table: str, where: dict[str, Any], schema: str | None = None, actor: str | None = None
+        self,
+        table: str,
+        where: dict[str, Any],
+        schema: str | None = None,
+        user: str | None = None,
+        client: str | None = None,
+        max_rows: int | None = None,
     ) -> dict:
-        with self.audit.record("delete_rows", table=table, schema=schema, actor=actor, params={"where": where}) as entry:
+        with self.audit.record(
+            "delete_rows", user=user, client=client, table=table, schema=schema, params={"where": where}
+        ) as entry:
             t = self._table(table, schema)
             stmt = delete(t).where(self._required_where(t, where, "deletes"))
             entry["sql"] = self._sql(stmt)
-            with self.engine.begin() as conn:
+            with self._write_transaction(user) as conn:
                 count = conn.execute(stmt).rowcount
+                self._check_rowcount(count, max_rows, "delete")
             entry["rowcount"] = count
             return {"deleted": count}
 
-    def execute_sql(self, sql: str, params: dict[str, Any] | None = None, actor: str | None = None) -> dict:
-        """Run any single statement (DDL/DML) in its own transaction."""
-        with self.audit.record("execute_sql", actor=actor, sql=sql, params=params) as entry:
+    def execute_sql(
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        user: str | None = None,
+        client: str | None = None,
+    ) -> dict:
+        """Run arbitrary SQL (DDL/DML) in its own transaction. Not stamped and not row-limited."""
+        with self.audit.record("execute_sql", user=user, client=client, sql=sql, params=params) as entry:
             if not sql or not sql.strip():
                 raise QueryError("Empty statement.")
-            with self.engine.begin() as conn:
+            with self._write_transaction(user) as conn:
                 result = conn.execute(text(sql), params or {})
                 if result.returns_rows:
                     out = self._rows(result, self.max_rows)

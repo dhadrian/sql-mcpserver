@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sql-mcpserver"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server for SQL databases with read-only and CRUD modes"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.10",
-    "sqlalchemy>=2.0",
+    "mcp>=1.10,<2",
+    "sqlalchemy>=2.0,<3",
 ]
 
 [project.optional-dependencies]

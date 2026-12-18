@@ -168,7 +168,7 @@ def test_insert_rejects_empty_row(db):
 
 # ------------------------------------------------------------------ write log
 def test_write_log_records_success_and_failure(db):
-    db.update_rows("users", {"age": 31}, {"name": "alice"}, actor="test-client/1.0")
+    db.update_rows("users", {"age": 31}, {"name": "alice"}, user="alice", client="test-client/1.0")
     with pytest.raises(QueryError):
         db.delete_rows("users", {})
     entries = audit_lines(db)
@@ -176,7 +176,7 @@ def test_write_log_records_success_and_failure(db):
     assert tools == ["execute_sql", "execute_sql", "insert_rows", "update_rows", "delete_rows"]
 
     upd = entries[3]
-    assert upd["status"] == "ok" and upd["rowcount"] == 1 and upd["actor"] == "test-client/1.0"
+    assert upd["status"] == "ok" and upd["rowcount"] == 1 and upd["user"] == "alice" and upd["client"] == "test-client/1.0"
     assert upd["params"] == {"values": {"age": 31}, "where": {"name": "alice"}}
     assert upd["sql"].startswith("UPDATE users SET age=?")
 
